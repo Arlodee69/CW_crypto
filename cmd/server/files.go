@@ -22,7 +22,7 @@ type fileStorage struct {
 	root string
 }
 
-const maxStoredSize = crypto.MaxPlaintextSize + crypto.EnvelopeSize
+const maxStoredSize = crypto.MaxEncryptedFileSize
 
 func (s fileStorage) list(w http.ResponseWriter, _ *http.Request, owner int64) {
 	files := []protocol.StoredFile{}
