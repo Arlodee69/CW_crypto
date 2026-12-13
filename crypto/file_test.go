@@ -15,7 +15,8 @@ func TestFileFormat(t *testing.T) {
 				input[i] = byte(i % 251)
 			}
 			var encrypted, restored bytes.Buffer
-			if err := EncryptFile(&encrypted, bytes.NewReader(input), int64(length), algorithm, key); err != nil {
+			options := FileOptions{Algorithm: algorithm, Mode: CTR, Padding: NoPadding}
+			if err := EncryptFileWithOptions(&encrypted, bytes.NewReader(input), int64(length), options, key); err != nil {
 				t.Fatal(err)
 			}
 			data := encrypted.Bytes()
@@ -33,7 +34,7 @@ func TestFileFormat(t *testing.T) {
 				if err := DecryptFile(io.Discard, bytes.NewReader(data), int64(len(data)), make([]byte, 16)); err == nil {
 					t.Fatal("wrong key was accepted")
 				}
-				data[legacyHeaderSize] ^= 0x80
+				data[headerSize] ^= 0x80
 				if err := DecryptFile(io.Discard, bytes.NewReader(data), int64(len(data)), key); err == nil {
 					t.Fatal("modified ciphertext was accepted")
 				}
@@ -42,15 +43,11 @@ func TestFileFormat(t *testing.T) {
 	}
 }
 
-func TestDecryptPreviouslyStoredFile(t *testing.T) {
-	// Written by the previous version of EncryptFile, before CWV2 was introduced.
-	data := decodeHex(t, "43573138018B62838361FB6F956240AE2D11228966477FFE942379D0F5CDE1AB60B5B25C75D1DA072862131125385C06627864E435F9EDAF018D5E")
-	var restored bytes.Buffer
-	if err := DecryptFile(&restored, bytes.NewReader(data), int64(len(data)), []byte("0123456789abcdef")); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(restored.Bytes(), []byte{1, 7, 0, 0, 8, 0}) {
-		t.Fatalf("unexpected restored data: %x", restored.Bytes())
+func TestRejectUnknownFormat(t *testing.T) {
+	data := make([]byte, EnvelopeSize)
+	copy(data, "XXXX")
+	if err := DecryptFile(io.Discard, bytes.NewReader(data), int64(len(data)), make([]byte, 16)); err == nil || err.Error() != "неизвестный формат зашифрованного файла" {
+		t.Fatalf("expected unknown format error, got %v", err)
 	}
 }
 
@@ -93,7 +90,7 @@ func TestFileModesAndPadding(t *testing.T) {
 	}
 }
 
-func TestNewFileAuthenticatesHeaderAndBody(t *testing.T) {
+func TestFileAuthenticatesHeaderAndBody(t *testing.T) {
 	var encrypted bytes.Buffer
 	key := []byte("0123456789abcdef")
 	plain := []byte("file contents\x00")
@@ -104,7 +101,7 @@ func TestNewFileAuthenticatesHeaderAndBody(t *testing.T) {
 	if data := encrypted.Bytes(); DecryptFile(io.Discard, bytes.NewReader(data), int64(len(data)), make([]byte, 16)) == nil {
 		t.Fatal("wrong key was accepted")
 	}
-	for _, offset := range []int{5, filePrefixSize, headerSize, encrypted.Len() - 1} {
+	for _, offset := range []int{0, 5, filePrefixSize, headerSize, encrypted.Len() - 1} {
 		data := bytes.Clone(encrypted.Bytes())
 		if offset == 5 {
 			data[offset] = byte(PCBC)

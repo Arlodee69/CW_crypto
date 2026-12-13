@@ -29,6 +29,7 @@ type client struct {
 	http   *http.Client
 	input  *bufio.Reader
 	token  string
+	output strings.Builder
 }
 
 var errInputEnded = errors.New("ввод завершён")
@@ -58,59 +59,7 @@ func main() {
 	c.menu()
 }
 
-func (c *client) menu() {
-	for {
-		fmt.Print(`
-1  Регистрация     2  Вход       3  Список файлов
-4  Загрузка        5  Скачивание 6  Удаление
-7  Сменить аккаунт 0  Выход
-`)
-		choice, err := c.read("Выбор", false)
-		choice = strings.TrimSpace(choice)
-		if err != nil || choice == "0" {
-			return
-		}
-		if (choice == "3" || choice == "4" || choice == "5" || choice == "6") && c.token == "" {
-			fmt.Println("Сначала выполни вход.")
-			continue
-		}
-		switch choice {
-		case "1":
-			err = c.account(false)
-		case "2":
-			err = c.account(true)
-		case "3":
-			err = c.list()
-		case "4":
-			err = c.upload()
-		case "5":
-			err = c.download()
-		case "6":
-			err = c.delete()
-		case "7":
-			c.token = ""
-			fmt.Println("Локальный сеанс завершён. Для смены аккаунта выбери «Вход».")
-		default:
-			fmt.Println("Выбери пункт меню от 0 до 7.")
-		}
-		if errors.Is(err, errInputEnded) {
-			return
-		}
-		if err != nil {
-			fmt.Printf("Ошибка. %v\n", err)
-		}
-	}
-}
-
-func (c *client) account(login bool) error {
-	name, err := c.read("Логин", false)
-	if err != nil {
-		return err
-	}
-	password, err := c.read("Пароль", true)
-	if err != nil {
-		return err
-	}
+func (c *client) account(login bool, name, password string) error {
 	route := "/register"
 	if login {
 		route = "/login"
@@ -125,7 +74,7 @@ func (c *client) account(login bool) error {
 	}
 	defer response.Body.Close()
 	if !login {
-		fmt.Println("Пользователь зарегистрирован. Выполни вход через меню.")
+		fmt.Fprintln(&c.output, "Пользователь зарегистрирован. Выполни вход через меню.")
 		return nil
 	}
 	var session protocol.Session
@@ -133,7 +82,7 @@ func (c *client) account(login bool) error {
 		return err
 	}
 	c.token = session.Token
-	fmt.Printf("Вход выполнен. Сеанс действует до %s.\n", session.ExpiresAt.Local().Format("02.01 15:04"))
+	fmt.Fprintf(&c.output, "Вход выполнен. Сеанс действует до %s.\n", session.ExpiresAt.Local().Format("02.01 15:04"))
 	return nil
 }
 
@@ -148,28 +97,15 @@ func (c *client) list() error {
 		return err
 	}
 	if len(files) == 0 {
-		fmt.Println("Файлов пока нет.")
+		fmt.Fprintln(&c.output, "Файлов пока нет.")
 	}
 	for _, file := range files {
-		printFile(file)
+		c.printFile(file)
 	}
 	return nil
 }
 
-func (c *client) upload() error {
-	path, err := c.read("Путь к исходному файлу", false)
-	if err != nil {
-		return err
-	}
-	path = strings.Trim(strings.TrimSpace(path), "\"")
-	options, err := c.readFileOptions()
-	if err != nil {
-		return err
-	}
-	key, err := c.readKey()
-	if err != nil {
-		return err
-	}
+func (c *client) upload(path string, options crypto.FileOptions, key []byte) error {
 	defer clear(key)
 	source, err := os.Open(path)
 	if err != nil {
@@ -184,7 +120,7 @@ func (c *client) upload() error {
 		return errors.New("укажи путь к обычному файлу")
 	}
 
-	encrypted, err := os.CreateTemp("", "cw18-*.tmp")
+	encrypted, err := os.CreateTemp("", "cwv2-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -206,33 +142,12 @@ func (c *client) upload() error {
 	if err := json.NewDecoder(response.Body).Decode(&file); err != nil {
 		return err
 	}
-	fmt.Println("Файл загружен.")
-	printFile(file)
+	fmt.Fprintln(&c.output, "Файл загружен.")
+	c.printFile(file)
 	return nil
 }
 
-func (c *client) download() error {
-	id, err := c.readID()
-	if err != nil {
-		return err
-	}
-	path, err := c.read("Куда сохранить файл", false)
-	if err != nil {
-		return err
-	}
-	path = strings.Trim(strings.TrimSpace(path), "\"")
-	if path == "" {
-		return errors.New("укажи путь к файлу")
-	}
-	if _, err := os.Lstat(path); err == nil {
-		return errors.New("по этому пути уже есть файл")
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	key, err := c.readKey()
-	if err != nil {
-		return err
-	}
+func (c *client) download(id, path string, key []byte) error {
 	defer clear(key)
 	response, err := c.request(http.MethodGet, "/files/"+id, "", nil)
 	if err != nil {
@@ -244,7 +159,7 @@ func (c *client) download() error {
 	if response.ContentLength > maxLength {
 		return errors.New("недопустимый размер зашифрованного файла")
 	}
-	encrypted, err := os.CreateTemp("", "cw18-*.tmp")
+	encrypted, err := os.CreateTemp("", "cwv2-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -258,7 +173,7 @@ func (c *client) download() error {
 		return err
 	}
 
-	draft, err := os.CreateTemp(filepath.Dir(path), ".cw18-*.part")
+	draft, err := os.CreateTemp(filepath.Dir(path), ".cwv2-*.part")
 	if err != nil {
 		return err
 	}
@@ -275,28 +190,17 @@ func (c *client) download() error {
 	if err := os.Link(draft.Name(), path); err != nil {
 		return err
 	}
-	fmt.Println("Файл сохранён.", path)
+	fmt.Fprintln(&c.output, "Файл сохранён.", path)
 	return nil
 }
 
-func (c *client) delete() error {
-	id, err := c.readID()
-	if err != nil {
-		return err
-	}
-	confirm, err := c.read("Для удаления введи да", false)
-	if err != nil {
-		return err
-	}
-	if !strings.EqualFold(strings.TrimSpace(confirm), "да") {
-		return nil
-	}
+func (c *client) delete(id string) error {
 	response, err := c.request(http.MethodDelete, "/files/"+id, "", nil)
 	if err != nil {
 		return err
 	}
 	response.Body.Close()
-	fmt.Println("Файл удалён.")
+	fmt.Fprintln(&c.output, "Файл удалён.")
 	return nil
 }
 
@@ -322,7 +226,9 @@ func (c *client) request(method, route, format string, body io.Reader) (*http.Re
 	text := "сервер отклонил запрос"
 	switch response.StatusCode {
 	case http.StatusUnauthorized:
-		c.token = ""
+		if route != "/login" {
+			c.token = ""
+		}
 		text = "неверные данные входа или истёк сеанс"
 	case http.StatusNotFound:
 		text = "файл не найден"
@@ -341,7 +247,9 @@ func (c *client) request(method, route, format string, body io.Reader) (*http.Re
 }
 
 func (c *client) read(prompt string, secret bool) (string, error) {
-	fmt.Print(prompt, ": ")
+	if prompt != "" {
+		fmt.Print(prompt, ": ")
+	}
 	fd := int(os.Stdin.Fd())
 	if secret && term.IsTerminal(fd) {
 		value, err := term.ReadPassword(fd)
@@ -421,6 +329,6 @@ func (c *client) readKey() ([]byte, error) {
 	return key, nil
 }
 
-func printFile(file protocol.StoredFile) {
-	fmt.Printf("%s  %d байт  %s\n", file.ID, file.Size, file.Path)
+func (c *client) printFile(file protocol.StoredFile) {
+	fmt.Fprintf(&c.output, "%s  %d байт  %s\n", file.ID, file.Size, file.Path)
 }

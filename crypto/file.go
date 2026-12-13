@@ -24,35 +24,23 @@ const (
 	MaxPlaintextSize = 64 * 1024 * 1024
 	fileBlockSize    = 8
 	fileSaltSize     = 16
-	legacyMagic      = "CW18"
-	fileMagic        = "CWV2"
-	legacyPrefixSize = 5 // magic and algorithm
+
+	fileMagic = "CWV2"
+
 	filePrefixSize   = 7 // magic, algorithm, mode and padding
 	fileLengthOffset = filePrefixSize + fileSaltSize
-	legacyHeaderSize = legacyPrefixSize + fileSaltSize
-	headerSize       = fileLengthOffset + 8
 
-	// EnvelopeSize is the overhead of the legacy format and the minimum stored size.
-	EnvelopeSize         = legacyHeaderSize + sha256.Size
-	MaxEncryptedFileSize = MaxPlaintextSize + headerSize + sha256.Size + fileBlockSize
+	headerSize = fileLengthOffset + 8
+
+	// EnvelopeSize is the size of the file header and authentication tag.
+	EnvelopeSize         = headerSize + sha256.Size
+	MaxEncryptedFileSize = MaxPlaintextSize + EnvelopeSize + fileBlockSize
 )
 
 type FileOptions struct {
 	Algorithm Algorithm
 	Mode      Mode
 	Padding   Padding
-}
-
-// EncryptFile writes the legacy CTR file format without padding.
-func EncryptFile(dst io.Writer, src io.Reader, length int64, algorithm Algorithm, key []byte) error {
-	if length < 0 || length > MaxPlaintextSize {
-		return errors.New("допустимый размер файла — до 64 МиБ")
-	}
-	var header [legacyHeaderSize]byte
-	copy(header[:], legacyMagic)
-	header[4] = byte(algorithm)
-	rand.Read(header[legacyPrefixSize:])
-	return writeEncrypted(dst, src, length, header[:], CTR, key)
 }
 
 // EncryptFileWithOptions records the selected mode and padding in the file header.
@@ -102,47 +90,28 @@ func DecryptFile(dst io.Writer, src io.Reader, length int64, key []byte) error {
 	if length < EnvelopeSize || length > MaxEncryptedFileSize {
 		return errors.New("недопустимый размер зашифрованного файла")
 	}
-	var headerBuf [headerSize]byte
-	if _, err := io.ReadFull(src, headerBuf[:4]); err != nil {
+	header := make([]byte, headerSize)
+	if _, err := io.ReadFull(src, header); err != nil {
 		return err
 	}
-	header := headerBuf[:]
-	magic := string(header[:4])
-	switch magic {
-	case legacyMagic:
-		header = header[:legacyHeaderSize]
-	case fileMagic:
-	default:
+	if string(header[:4]) != fileMagic {
 		return errors.New("неизвестный формат зашифрованного файла")
 	}
-	if _, err := io.ReadFull(src, header[4:]); err != nil {
+	cipherLength := length - EnvelopeSize
+	mode, padding := Mode(header[5]), Padding(header[6])
+	if !mode.valid() {
+		return errors.New("неизвестный режим шифрования")
+	}
+	originalLength := binary.BigEndian.Uint64(header[fileLengthOffset:])
+	if originalLength > MaxPlaintextSize {
+		return errors.New("недопустимый размер исходного файла в заголовке")
+	}
+	count, err := paddingLength(int64(originalLength), mode, padding)
+	if err != nil {
 		return err
 	}
-
-	cipherLength := length - int64(len(header)) - sha256.Size
-	mode, padding := CTR, NoPadding
-	count := 0
-	if magic == legacyMagic {
-		if cipherLength > MaxPlaintextSize {
-			return errors.New("недопустимый размер зашифрованного файла")
-		}
-	} else {
-		mode, padding = Mode(header[5]), Padding(header[6])
-		if !mode.valid() {
-			return errors.New("неизвестный режим шифрования")
-		}
-		originalLength := binary.BigEndian.Uint64(header[fileLengthOffset:])
-		if originalLength > MaxPlaintextSize {
-			return errors.New("недопустимый размер исходного файла в заголовке")
-		}
-		var err error
-		count, err = paddingLength(int64(originalLength), mode, padding)
-		if err != nil {
-			return err
-		}
-		if int64(originalLength)+int64(count) != cipherLength {
-			return errors.New("размер шифртекста не соответствует заголовку")
-		}
+	if int64(originalLength)+int64(count) != cipherLength {
+		return errors.New("размер шифртекста не соответствует заголовку")
 	}
 	transform, mac, err := fileTransform(header, mode, key, true)
 	if err != nil {
@@ -205,13 +174,8 @@ func fileTransform(header []byte, mode Mode, key []byte, decrypt bool) (func([]b
 	if len(key) != 16 {
 		return nil, nil, errors.New("ключ файла должен содержать 16 байт")
 	}
-	prefixSize := legacyPrefixSize
-	keyLength := 48
-	if len(header) == headerSize {
-		prefixSize = filePrefixSize
-		keyLength = 64
-	}
-	keys, err := hkdf.Key(sha256.New, key, header[prefixSize:prefixSize+fileSaltSize], string(header[:prefixSize]), keyLength)
+	salt := header[filePrefixSize:fileLengthOffset]
+	keys, err := hkdf.Key(sha256.New, key, salt, string(header[:filePrefixSize]), 64)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -229,10 +193,7 @@ func fileTransform(header []byte, mode Mode, key []byte, decrypt bool) (func([]b
 		return nil, nil, err
 	}
 	var iv [fileBlockSize]byte
-	var delta uint64
-	if len(header) == headerSize {
-		copy(iv[:], keys[48:56])
-		delta = binary.BigEndian.Uint64(keys[56:64]) | 1
-	}
+	copy(iv[:], keys[48:56])
+	delta := binary.BigEndian.Uint64(keys[56:64]) | 1
 	return modeTransform(block, mode, iv[:], delta, decrypt), hmac.New(sha256.New, keys[16:48]), nil
 }
